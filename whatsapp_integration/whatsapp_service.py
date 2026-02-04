@@ -1,0 +1,369 @@
+# -*- coding: utf-8 -*-
+"""
+WhatsApp Service using Meta Cloud API
+Supports interactive buttons, lists, and rich messages
+"""
+import requests
+from django.conf import settings
+import logging
+import json
+
+logger = logging.getLogger(__name__)
+
+
+def send_whatsapp_message(to_number, message_type='text', **kwargs):
+    """
+    Send message via WhatsApp Business API (Meta Cloud API)
+    
+    Args:
+        to_number: Phone number (format: 237670123456)
+        message_type: 'text', 'interactive', 'template'
+        **kwargs: Additional parameters based on message type
+    """
+    try:
+        # Format phone number (remove + and spaces)
+        phone = to_number.replace('+', '').replace(' ', '').replace('whatsapp:', '')
+        
+        url = f"{settings.WHATSAPP_API_URL}/{settings.WHATSAPP_PHONE_NUMBER_ID}/messages"
+        
+        headers = {
+            'Authorization': f'Bearer {settings.WHATSAPP_ACCESS_TOKEN}',
+            'Content-Type': 'application/json'
+        }
+        
+        # Build payload based on message type
+        if message_type == 'text':
+            payload = {
+                'messaging_product': 'whatsapp',
+                'to': phone,
+                'type': 'text',
+                'text': {'body': kwargs.get('text', '')}
+            }
+        elif message_type == 'interactive':
+            payload = {
+                'messaging_product': 'whatsapp',
+                'to': phone,
+                'type': 'interactive',
+                'interactive': kwargs.get('interactive')
+            }
+        else:
+            payload = {
+                'messaging_product': 'whatsapp',
+                'to': phone,
+                'type': message_type,
+                **kwargs
+            }
+        
+        logger.info(f"Sending {message_type} to {phone}")
+        
+        response = requests.post(url, headers=headers, json=payload, timeout=10)
+        
+        if response.status_code == 200:
+            logger.info(f"Message sent successfully to {phone}")
+            return {'success': True, 'response': response.json()}
+        else:
+            logger.error(f"Failed to send message: {response.text}")
+            return {'success': False, 'error': response.text}
+            
+    except Exception as e:
+        logger.error(f"Error sending WhatsApp message: {str(e)}")
+        return {'success': False, 'error': str(e)}
+
+
+def send_text_message(to_number, text):
+    """Send simple text message"""
+    return send_whatsapp_message(to_number, 'text', text=text)
+
+
+def send_welcome_menu(to_number):
+    """Send main menu with clickable buttons (list format)"""
+    interactive = {
+        'type': 'list',
+        'header': {
+            'type': 'text',
+            'text': '🚌 Bus Booking System'
+        },
+        'body': {
+            'text': 'Welcome! 👋 Choose a service from the menu below to get started.'
+        },
+        'footer': {
+            'text': 'Fast & Reliable Service'
+        },
+        'action': {
+            'button': 'Main Menu 📋',
+            'sections': [
+                {
+                    'title': 'Our Services',
+                    'rows': [
+                        {
+                            'id': 'book_ticket',
+                            'title': '🎫 Book Bus Ticket',
+                            'description': 'Reserve your seat now'
+                        },
+                        {
+                            'id': 'track_parcel',
+                            'title': '📦 Track Parcel',
+                            'description': 'Check delivery status'
+                        },
+                        {
+                            'id': 'my_bookings',
+                            'title': '📋 My Bookings',
+                            'description': 'View your trips'
+                        },
+                        {
+                            'id': 'loyalty_points',
+                            'title': '🎁 Loyalty Points',
+                            'description': 'Check your rewards'
+                        },
+                        {
+                            'id': 'help',
+                            'title': '❓ Help & Support',
+                            'description': 'Get assistance'
+                        }
+                    ]
+                }
+            ]
+        }
+    }
+    
+    return send_whatsapp_message(to_number, 'interactive', interactive=interactive)
+
+
+def send_route_menu(to_number):
+    """
+    Send available routes as an interactive list
+    Routes are displayed IMMEDIATELY without needing to click an intermediate button
+    """
+    from bookings.models import Route
+    
+    routes = Route.objects.filter(is_active=True).order_by('origin', 'destination')[:10]  # Max 10 items in WhatsApp list
+    
+    if not routes.exists():
+        logger.warning("No active routes to display")
+        return send_text_message(to_number, "❌ No routes are currently available. Please contact support.")
+    
+    rows = []
+    for route in routes:
+        # Create a clear title and description for each route
+        title = f'{route.origin} → {route.destination}'
+        
+        # Show price range in description
+        prices = []
+        if route.economy_price:
+            prices.append(f'Economy: {route.economy_price:,.0f}')
+        if route.regular_price:
+            prices.append(f'Regular: {route.regular_price:,.0f}')
+        if route.vip_price:
+            prices.append(f'VIP: {route.vip_price:,.0f}')
+        
+        description = f"From {route.economy_price:,.0f} XAF | {route.distance_km}km"
+        
+        rows.append({
+            'id': f'route_{route.id}',
+            'title': title[:24],  # WhatsApp limit: 24 chars for title
+            'description': description[:72]  # WhatsApp limit: 72 chars for description
+        })
+    
+    interactive = {
+        'type': 'list',
+        'header': {
+            'type': 'text',
+            'text': '🗺️ Select Your Route'
+        },
+        'body': {
+            'text': f'We have {routes.count()} routes available. Select your destination to continue booking.'
+        },
+        'footer': {
+            'text': 'Tap to view all routes'
+        },
+        'action': {
+            'button': 'View Routes 🚌',  # This button will auto-expand the list
+            'sections': [
+                {
+                    'title': 'Available Routes',
+                    'rows': rows
+                }
+            ]
+        }
+    }
+    
+    return send_whatsapp_message(to_number, 'interactive', interactive=interactive)
+
+
+def send_service_class_buttons(to_number, route):
+    """Send service class selection with reply buttons"""
+    # Truncate prices to fit in button title (max 20 chars)
+    interactive = {
+        'type': 'button',
+        'body': {
+            'text': f'*Route Selected*\n{route.origin} → {route.destination}\n\n💰 *Choose Your Service Class:*'
+        },
+        'action': {
+            'buttons': [
+                {
+                    'type': 'reply',
+                    'reply': {
+                        'id': f'economy_{route.id}',
+                        'title': f'💺 {route.economy_price:,.0f} XAF'
+                    }
+                },
+                {
+                    'type': 'reply',
+                    'reply': {
+                        'id': f'regular_{route.id}',
+                        'title': f'⭐ {route.regular_price:,.0f} XAF'
+                    }
+                },
+                {
+                    'type': 'reply',
+                    'reply': {
+                        'id': f'vip_{route.id}',
+                        'title': f'💎 {route.vip_price:,.0f} XAF'
+                    }
+                }
+            ]
+        },
+        'footer': {
+            'text': 'Economy | Regular | VIP'
+        }
+    }
+    
+    return send_whatsapp_message(to_number, 'interactive', interactive=interactive)
+
+
+def send_time_selection_buttons(to_number):
+    """Send departure time selection buttons"""
+    interactive = {
+        'type': 'button',
+        'body': {
+            'text': '🕐 *Select Departure Time*\n\nChoose when you want to travel:'
+        },
+        'action': {
+            'buttons': [
+                {
+                    'type': 'reply',
+                    'reply': {
+                        'id': 'time_morning',
+                        'title': '🌅 Morning 10AM'
+                    }
+                },
+                {
+                    'type': 'reply',
+                    'reply': {
+                        'id': 'time_evening',
+                        'title': '🌙 Evening 9PM'
+                    }
+                }
+            ]
+        },
+        'footer': {
+            'text': 'Select your preferred time'
+        }
+    }
+    
+    return send_whatsapp_message(to_number, 'interactive', interactive=interactive)
+
+
+def send_booking_confirmation(to_number, booking):
+    """Send booking confirmation with all details"""
+    # Format seat numbers nicely
+    seats_str = ', '.join(map(str, booking.seat_numbers))
+    
+    text = f"""
+✅ *BOOKING CONFIRMED!*
+
+━━━━━━━━━━━━━━━━━━━━━
+📋 *Booking Details*
+━━━━━━━━━━━━━━━━━━━━━
+
+🎫 Reference: *{booking.booking_reference}*
+
+👤 Passenger: {booking.passenger_name}
+
+🗺️ Route: {booking.trip.route.origin} → {booking.trip.route.destination}
+
+📅 Date: {booking.trip.departure_date.strftime('%B %d, %Y')}
+
+🕐 Time: {booking.trip.get_departure_time_display()}
+
+💺 Seats: {seats_str}
+
+🎫 Class: {booking.get_service_class_display()}
+
+💰 Total: *{booking.total_amount:,.0f} XAF*
+
+━━━━━━━━━━━━━━━━━━━━━
+⚠️ *Important*
+━━━━━━━━━━━━━━━━━━━━━
+
+• Arrive *30 minutes* before departure
+• Bring a valid ID card
+• Show this message at check-in
+
+💳 *Payment*
+Please pay via MTN or Orange Mobile Money
+
+━━━━━━━━━━━━━━━━━━━━━
+
+Safe travels! 🚌
+
+_Type 'menu' to return to main menu_
+    """
+    
+    return send_text_message(to_number, text.strip())
+
+
+def send_parcel_arrival_notification(parcel):
+    """Send parcel arrival notification"""
+    text = f"""
+📦 *PARCEL ARRIVED!*
+
+━━━━━━━━━━━━━━━━━━━━━
+
+Your package is ready for collection!
+
+🔢 Tracking: *{parcel.tracking_number}*
+
+👤 Recipient: {parcel.recipient_name}
+
+📍 From: {parcel.origin}
+📍 To: {parcel.destination}
+
+━━━━━━━━━━━━━━━━━━━━━
+⏰ *Collection Details*
+━━━━━━━━━━━━━━━━━━━━━
+
+🏢 Office Hours: 8:00 AM - 6:00 PM
+
+⚠️ Requirements:
+• Valid ID card
+• This tracking number
+
+━━━━━━━━━━━━━━━━━━━━━
+
+Please collect as soon as possible.
+
+_Type 'menu' for main menu_
+    """
+    
+    return send_text_message(parcel.recipient_phone, text.strip())
+
+
+def send_route_details_text(to_number, route):
+    """Send detailed route information as text (alternative to interactive buttons)"""
+    text = f"""
+🗺️ *Route Details*
+
+From: {route.origin}
+To: {route.destination}
+Distance: {route.distance_km} km
+
+💰 *Pricing*
+💺 Economy: {route.economy_price:,.0f} XAF
+⭐ Regular: {route.regular_price:,.0f} XAF
+💎 VIP: {route.vip_price:,.0f} XAF
+
+Select this route to continue booking.
+    """
+    
+    return send_text_message(to_number, text.strip())
