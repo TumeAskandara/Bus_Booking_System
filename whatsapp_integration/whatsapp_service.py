@@ -5,6 +5,7 @@ Supports interactive buttons, lists, and rich messages
 """
 import requests
 from django.conf import settings
+from datetime import timedelta
 import logging
 import json
 
@@ -81,10 +82,10 @@ def send_welcome_menu(to_number):
         'type': 'list',
         'header': {
             'type': 'text',
-            'text': '🚌 Bus Booking System'
+            'text': '🚌 Vatican Agency'
         },
         'body': {
-            'text': 'Welcome! 👋 Choose a service from the menu below to get started.'
+            'text': 'Welcome! 👋 to Vatican, Choose a service from the menu below to get started.'
         },
         'footer': {
             'text': 'Fast & Reliable Service'
@@ -148,14 +149,6 @@ def send_route_menu(to_number):
         title = f'{route.origin} → {route.destination}'
         
         # Show price range in description
-        prices = []
-        if route.economy_price:
-            prices.append(f'Economy: {route.economy_price:,.0f}')
-        if route.regular_price:
-            prices.append(f'Regular: {route.regular_price:,.0f}')
-        if route.vip_price:
-            prices.append(f'VIP: {route.vip_price:,.0f}')
-        
         description = f"From {route.economy_price:,.0f} XAF | {route.distance_km}km"
         
         rows.append({
@@ -177,7 +170,7 @@ def send_route_menu(to_number):
             'text': 'Tap to view all routes'
         },
         'action': {
-            'button': 'View Routes 🚌',  # This button will auto-expand the list
+            'button': 'View Routes 🚌',
             'sections': [
                 {
                     'title': 'Available Routes',
@@ -190,13 +183,66 @@ def send_route_menu(to_number):
     return send_whatsapp_message(to_number, 'interactive', interactive=interactive)
 
 
+def send_date_time_selection_buttons(to_number, route):
+    """Send date and time selection as interactive list"""
+    from django.utils import timezone
+    
+    today = timezone.now().date()
+    tomorrow = today + timedelta(days=1)
+    
+    interactive = {
+        'type': 'list',
+        'header': {
+            'type': 'text',
+            'text': f'🗺️ {route.origin} → {route.destination}'
+        },
+        'body': {
+            'text': f'Route selected! Distance: {route.distance_km}km\n\n📅 *Choose your travel date and time:*'
+        },
+        'footer': {
+            'text': 'Select date & time'
+        },
+        'action': {
+            'button': 'View Schedule 📅',
+            'sections': [
+                {
+                    'title': 'Departure Schedule',
+                    'rows': [
+                        {
+                            'id': f'datetime_today_morning_{route.id}',
+                            'title': '✅ Today Morning',
+                            'description': f'{today.strftime("%b %d")} at 10:00 AM'
+                        },
+                        {
+                            'id': f'datetime_today_evening_{route.id}',
+                            'title': '✅ Today Evening',
+                            'description': f'{today.strftime("%b %d")} at 9:00 PM'
+                        },
+                        {
+                            'id': f'datetime_tomorrow_morning_{route.id}',
+                            'title': '✅ Tomorrow Morning',
+                            'description': f'{tomorrow.strftime("%b %d")} at 10:00 AM'
+                        },
+                        {
+                            'id': f'datetime_tomorrow_evening_{route.id}',
+                            'title': '✅ Tomorrow Evening',
+                            'description': f'{tomorrow.strftime("%b %d")} at 9:00 PM'
+                        }
+                    ]
+                }
+            ]
+        }
+    }
+    
+    return send_whatsapp_message(to_number, 'interactive', interactive=interactive)
+
+
 def send_service_class_buttons(to_number, route):
-    """Send service class selection with reply buttons"""
-    # Truncate prices to fit in button title (max 20 chars)
+    """Send service class selection with reply buttons - DIRECTLY BOOKS 1 SEAT"""
     interactive = {
         'type': 'button',
         'body': {
-            'text': f'*Route Selected*\n{route.origin} → {route.destination}\n\n💰 *Choose Your Service Class:*'
+            'text': f'*Route Selected*\n{route.origin} → {route.destination}\n\n💰 *Choose Your Service Class:*\n\n(1 seat will be automatically reserved)'
         },
         'action': {
             'buttons': [
@@ -231,33 +277,49 @@ def send_service_class_buttons(to_number, route):
     return send_whatsapp_message(to_number, 'interactive', interactive=interactive)
 
 
-def send_time_selection_buttons(to_number):
-    """Send departure time selection buttons"""
+def send_booking_confirmation_buttons(to_number, booking_details):
+    """Send booking confirmation with Confirm/Cancel buttons"""
+    route_name = booking_details['route_name']
+    travel_date = booking_details['travel_date']
+    travel_time = booking_details['travel_time']
+    service_class = booking_details['service_class']
+    seat_number = booking_details['seat_number']
+    total_amount = booking_details['total_amount']
+    
     interactive = {
         'type': 'button',
         'body': {
-            'text': '🕐 *Select Departure Time*\n\nChoose when you want to travel:'
+            'text': f"""✅ *Confirm Your Booking*
+
+🗺️ Route: {route_name}
+📅 Date: {travel_date}
+🕐 Time: {travel_time}
+💺 Class: {service_class}
+🪑 Seat: {seat_number}
+💰 Total: {total_amount:,.0f} XAF
+
+Please confirm your booking:"""
         },
         'action': {
             'buttons': [
                 {
                     'type': 'reply',
                     'reply': {
-                        'id': 'time_morning',
-                        'title': '🌅 Morning 10AM'
+                        'id': 'confirm_booking',
+                        'title': '✅ Confirm'
                     }
                 },
                 {
                     'type': 'reply',
                     'reply': {
-                        'id': 'time_evening',
-                        'title': '🌙 Evening 9PM'
+                        'id': 'cancel_booking',
+                        'title': '❌ Cancel'
                     }
                 }
             ]
         },
         'footer': {
-            'text': 'Select your preferred time'
+            'text': 'Review your booking details'
         }
     }
     
@@ -286,7 +348,7 @@ def send_booking_confirmation(to_number, booking):
 
 🕐 Time: {booking.trip.get_departure_time_display()}
 
-💺 Seats: {seats_str}
+💺 Seat: {seats_str}
 
 🎫 Class: {booking.get_service_class_display()}
 
@@ -296,9 +358,9 @@ def send_booking_confirmation(to_number, booking):
 ⚠️ *Important*
 ━━━━━━━━━━━━━━━━━━━━━
 
-• Arrive *30 minutes* before departure
-• Bring a valid ID card
-• Show this message at check-in
+- Arrive *30 minutes* before departure
+- Bring a valid ID card
+- Show this message at check-in
 
 💳 *Payment*
 Please pay via MTN or Orange Mobile Money
@@ -336,8 +398,8 @@ Your package is ready for collection!
 🏢 Office Hours: 8:00 AM - 6:00 PM
 
 ⚠️ Requirements:
-• Valid ID card
-• This tracking number
+- Valid ID card
+- This tracking number
 
 ━━━━━━━━━━━━━━━━━━━━━
 
@@ -347,23 +409,3 @@ _Type 'menu' for main menu_
     """
     
     return send_text_message(parcel.recipient_phone, text.strip())
-
-
-def send_route_details_text(to_number, route):
-    """Send detailed route information as text (alternative to interactive buttons)"""
-    text = f"""
-🗺️ *Route Details*
-
-From: {route.origin}
-To: {route.destination}
-Distance: {route.distance_km} km
-
-💰 *Pricing*
-💺 Economy: {route.economy_price:,.0f} XAF
-⭐ Regular: {route.regular_price:,.0f} XAF
-💎 VIP: {route.vip_price:,.0f} XAF
-
-Select this route to continue booking.
-    """
-    
-    return send_text_message(to_number, text.strip())

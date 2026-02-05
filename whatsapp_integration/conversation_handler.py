@@ -2,15 +2,17 @@
 """
 WhatsApp Conversation Handler for Meta Cloud API
 Handles all incoming messages including interactive button/list responses
+NO SEAT SELECTION - Auto-assigns 1 seat per booking
 """
 from bookings.models import Customer, Route, Trip, Booking, Parcel, Seat
 from .whatsapp_service import (
     send_welcome_menu, 
     send_route_menu,
+    send_date_time_selection_buttons,
     send_service_class_buttons,
-    send_time_selection_buttons,
     send_text_message,
     send_booking_confirmation,
+    send_booking_confirmation_buttons,
 )
 from django.utils import timezone
 from datetime import datetime, timedelta
@@ -109,72 +111,87 @@ def handle_incoming_message(webhook_data):
         logger.info(f"Current step: {current_step}")
         logger.info(f"Message body: {message_body}")
         
-        # Handle based on message content or current step
-        # Start/Menu commands
+        # ============================================================
+        # MESSAGE ROUTING - ORDER MATTERS!
+        # ============================================================
+        
+        # 1. Start/Menu commands (highest priority)
         if message_body.lower() in ['hi', 'hello', 'menu', 'start']:
             handle_start(from_number, customer)
+            return True
         
-        # Main menu selections (from list)
-        elif message_body == 'book_ticket':
+        # 2. Main menu selections (from list)
+        if message_body == 'book_ticket':
             logger.info("User selected: Book Ticket")
             handle_book_ticket(from_number, customer)
+            return True
         
-        elif message_body == 'track_parcel':
+        if message_body == 'track_parcel':
             logger.info("User selected: Track Parcel")
             send_text_message(from_number, "📦 Please enter your parcel tracking number:")
             update_conversation_state(from_number, 'TRACK_PARCEL', {})
+            return True
         
-        elif message_body == 'my_bookings':
+        if message_body == 'my_bookings':
             logger.info("User selected: My Bookings")
             handle_view_bookings(from_number, customer)
+            return True
         
-        elif message_body == 'loyalty_points':
+        if message_body == 'loyalty_points':
             logger.info("User selected: Loyalty Points")
             handle_loyalty_check(from_number, customer)
+            return True
         
-        elif message_body == 'help':
+        if message_body == 'help':
             logger.info("User selected: Help")
             handle_help(from_number)
+            return True
         
-        # Route selection (from list - format: route_1, route_2, etc.)
-        elif message_body.startswith('route_'):
+        # 3. Route selection (from list - format: route_1, route_2, etc.)
+        if message_body.startswith('route_'):
             logger.info(f"User selected route: {message_body}")
             handle_route_selection(from_number, customer, message_body, state)
+            return True
         
-        # Service class selection (from buttons - format: economy_1, regular_1, vip_1)
-        elif message_body.startswith(('economy_', 'regular_', 'vip_')):
+        # 4. Date and time selection (format: datetime_today_morning_1, etc.)
+        if message_body.startswith('datetime_'):
+            logger.info(f"User selected date/time: {message_body}")
+            handle_datetime_selection(from_number, customer, message_body, state)
+            return True
+        
+        # 5. Service class selection (from buttons - format: economy_1, regular_1, vip_1)
+        if message_body.startswith(('economy_', 'regular_', 'vip_')):
             logger.info(f"User selected class: {message_body}")
-            handle_class_selection(from_number, customer, message_body, state)
+            handle_class_selection_and_book(from_number, customer, message_body, state)
+            return True
         
-        # Time selection (from buttons - format: time_morning, time_evening)
-        elif message_body.startswith('time_'):
-            logger.info(f"User selected time: {message_body}")
-            handle_time_selection(from_number, customer, message_body, state)
+        # 6. Booking confirmation buttons (confirm_booking / cancel_booking)
+        if message_body == 'confirm_booking':
+            logger.info("User clicked CONFIRM button")
+            handle_booking_confirmation(from_number, customer, 'YES', state)
+            return True
         
-        # Date selection (text input in format YYYY-MM-DD)
-        elif current_step == 'SELECT_DATE':
-            logger.info("Handling date selection")
-            handle_date_input(from_number, customer, message_body, state)
+        if message_body == 'cancel_booking':
+            logger.info("User clicked CANCEL button")
+            handle_booking_confirmation(from_number, customer, 'NO', state)
+            return True
         
-        # Seat quantity selection (text input: 1-5)
-        elif current_step == 'SELECT_SEATS':
-            logger.info("Handling seat selection")
-            handle_seat_input(from_number, customer, message_body, state)
+        # 7. State-based handlers (context-dependent)
+        if current_step == 'CONFIRM_BOOKING':
+            # Legacy text confirmation (keep for backwards compatibility)
+            if message_body.upper() in ['YES', 'Y', 'NO', 'N', 'CONFIRM', 'CANCEL']:
+                logger.info("Handling booking confirmation (text fallback)")
+                handle_booking_confirmation(from_number, customer, message_body, state)
+                return True
         
-        # Booking confirmation (YES/NO)
-        elif current_step == 'CONFIRM_BOOKING':
-            logger.info("Handling booking confirmation")
-            handle_booking_confirmation(from_number, customer, message_body, state)
-        
-        # Parcel tracking (tracking number input)
-        elif current_step == 'TRACK_PARCEL':
+        if current_step == 'TRACK_PARCEL':
             logger.info("Handling parcel tracking")
             handle_parcel_tracking(from_number, customer, message_body)
+            return True
         
-        else:
-            logger.warning(f"Unhandled state or message: step={current_step}, message={message_body}")
-            send_text_message(from_number, "Sorry, I didn't understand that. Type 'menu' to see options.")
-        
+        # 8. Fallback - unrecognized input
+        logger.warning(f"Unhandled message: step={current_step}, message={message_body}")
+        send_text_message(from_number, "Sorry, I didn't understand that. Type 'menu' to see options.")
         return True
         
     except Exception as e:
@@ -214,87 +231,75 @@ def handle_route_selection(phone_number, customer, route_id_str, state):
         route = Route.objects.get(id=route_id)
         logger.info(f"Found route: {route.origin} to {route.destination}")
         
-        # Ask for date
-        tomorrow = (timezone.now() + timedelta(days=1)).strftime('%Y-%m-%d')
-        msg = f"""📅 *Select Travel Date*
-
-Route: {route.origin} → {route.destination}
-
-Please enter date in format: YYYY-MM-DD
-Example: {tomorrow}
-
-Earliest booking: Tomorrow"""
+        # Send date+time selection buttons immediately
+        send_date_time_selection_buttons(phone_number, route)
         
-        send_text_message(phone_number, msg)
-        
-        state['route_id'] = route.id
-        update_conversation_state(phone_number, 'SELECT_DATE', state)
+        # Update state with route_id
+        new_state = {'route_id': route.id}
+        update_conversation_state(phone_number, 'SELECT_DATE_TIME', new_state)
         
     except Route.DoesNotExist:
         logger.error(f"Route not found: {route_id_str}")
         send_text_message(phone_number, "Sorry, that route is not available. Please try again.")
     except Exception as e:
-        logger.error(f"Error in route selection: {str(e)}")
+        logger.error(f"Error in route selection: {str(e)}", exc_info=True)
         send_text_message(phone_number, "An error occurred. Please type 'menu' to start again.")
 
 
-def handle_date_input(phone_number, customer, date_str, state):
-    """Handle date input from user"""
+def handle_datetime_selection(phone_number, customer, datetime_str, state):
+    """Handle combined date and time selection"""
     try:
-        travel_date = datetime.strptime(date_str, '%Y-%m-%d').date()
+        # Parse format: datetime_today_morning_1 or datetime_tomorrow_evening_2
+        parts = datetime_str.split('_')
+        day_type = parts[1]  # 'today' or 'tomorrow'
+        time_type = parts[2]  # 'morning' or 'evening'
         
-        if travel_date < timezone.now().date():
-            send_text_message(phone_number, "❌ Cannot book for past dates. Please enter a future date.")
-            return
+        # Calculate date
+        today = timezone.now().date()
+        if day_type == 'today':
+            travel_date = today
+        else:  # tomorrow
+            travel_date = today + timedelta(days=1)
         
-        logger.info(f"Valid date selected: {travel_date}")
+        # Set time
+        departure_time = '10:00:00' if time_type == 'morning' else '21:00:00'
         
-        # Send time selection buttons
-        send_time_selection_buttons(phone_number)
-        
-        state['travel_date'] = travel_date.isoformat()
-        update_conversation_state(phone_number, 'SELECT_TIME', state)
-        
-    except ValueError:
-        send_text_message(phone_number, "❌ Invalid date format. Please use YYYY-MM-DD (e.g., 2026-02-05)")
-
-
-def handle_time_selection(phone_number, customer, time_str, state):
-    """Handle time selection from buttons"""
-    try:
-        # Extract time (format: time_morning or time_evening)
-        time_map = {
-            'time_morning': '10:00:00',
-            'time_evening': '21:00:00'
-        }
-        
-        departure_time = time_map.get(time_str)
-        if not departure_time:
-            logger.error(f"Invalid time selection: {time_str}")
-            return
-        
-        logger.info(f"Time selected: {departure_time}")
+        logger.info(f"Date: {travel_date}, Time: {departure_time}")
         
         route = Route.objects.get(id=state['route_id'])
         
         # Send service class buttons
         send_service_class_buttons(phone_number, route)
         
-        state['departure_time'] = departure_time
-        update_conversation_state(phone_number, 'SELECT_CLASS', state)
+        # Update state with date and time
+        new_state = state.copy()
+        new_state['travel_date'] = travel_date.isoformat()
+        new_state['departure_time'] = departure_time
+        update_conversation_state(phone_number, 'SELECT_CLASS', new_state)
         
     except Exception as e:
-        logger.error(f"Error in time selection: {str(e)}")
+        logger.error(f"Error in datetime selection: {str(e)}", exc_info=True)
+        send_text_message(phone_number, "An error occurred. Please type 'menu' to start again.")
 
 
-def handle_class_selection(phone_number, customer, class_str, state):
-    """Handle service class selection from buttons"""
+def handle_class_selection_and_book(phone_number, customer, class_str, state):
+    """
+    Handle service class selection and PREPARE BOOKING with 1 seat
+    Shows confirmation buttons instead of text YES/NO
+    """
     try:
         # Extract class and route ID (format: economy_1, regular_2, vip_3)
         parts = class_str.split('_')
         class_type = parts[0].upper()
         
         logger.info(f"Class selected: {class_type}")
+        logger.info(f"Current state: {state}")
+        
+        # Verify we have required state
+        if 'route_id' not in state or 'travel_date' not in state or 'departure_time' not in state:
+            logger.error("Missing required state data")
+            send_text_message(phone_number, "❌ Session expired. Please type 'menu' to start again.")
+            return
         
         route = Route.objects.get(id=state['route_id'])
         travel_date = datetime.fromisoformat(state['travel_date']).date()
@@ -313,75 +318,56 @@ def handle_class_selection(phone_number, customer, class_str, state):
         
         if created:
             logger.info(f"Created new trip: {trip.id}")
+        else:
+            logger.info(f"Using existing trip: {trip.id}")
         
-        # Show available seats
+        # Get available seats and auto-assign 1 seat
         available = trip.get_available_seats()
         
-        msg = f"""💺 *Select Number of Seats*
-
-Available seats: {len(available)}
-Sample seats: {', '.join(map(str, available[:20]))}{'...' if len(available) > 20 else ''}
-
-*How many seats do you need?*
-Enter a number from 1 to 5"""
-        
-        send_text_message(phone_number, msg)
-        
-        state['service_class'] = class_type
-        state['trip_id'] = trip.id
-        update_conversation_state(phone_number, 'SELECT_SEATS', state)
-        
-    except Exception as e:
-        logger.error(f"Error in class selection: {str(e)}")
-
-
-def handle_seat_input(phone_number, customer, num_str, state):
-    """Handle seat quantity input"""
-    try:
-        num_seats = int(num_str)
-        
-        if not (1 <= num_seats <= 5):
-            send_text_message(phone_number, "❌ Please enter a number between 1 and 5.")
+        if len(available) < 1:
+            send_text_message(phone_number, "❌ Sorry, no seats available for this trip. Please choose another date/time.")
             return
         
-        trip = Trip.objects.get(id=state['trip_id'])
-        available = trip.get_available_seats()
+        # Auto-assign the first available seat
+        selected_seat = available[0]
+        num_seats = 1
         
-        if num_seats > len(available):
-            send_text_message(phone_number, f"❌ Only {len(available)} seats available. Please enter a smaller number.")
-            return
-        
-        # Auto-assign seats
-        selected_seats = available[:num_seats]
-        route = Route.objects.get(id=state['route_id'])
-        price = route.get_price(state['service_class'])
+        # Calculate price
+        price = route.get_price(class_type)
         total_amount = price * num_seats
         
-        logger.info(f"Seats selected: {selected_seats}, Total: {total_amount}")
+        logger.info(f"Auto-assigned seat: {selected_seat}, Total: {total_amount}")
         
-        # Send confirmation
-        msg = f"""✅ *Confirm Your Booking*
-
-Route: {route.origin} → {route.destination}
-Date: {state['travel_date']}
-Time: {'10:00 AM' if state['departure_time'] == '10:00:00' else '9:00 PM'}
-Class: {state['service_class']}
-Seats: {', '.join(map(str, selected_seats))}
-Total: {total_amount:,.0f} XAF
-
-Reply *YES* to confirm or *NO* to cancel."""
+        # Prepare booking details for confirmation
+        booking_details = {
+            'route_name': f"{route.origin} → {route.destination}",
+            'travel_date': travel_date.strftime('%B %d, %Y'),
+            'travel_time': '10:00 AM' if state['departure_time'] == '10:00:00' else '9:00 PM',
+            'service_class': class_type,
+            'seat_number': selected_seat,
+            'total_amount': total_amount
+        }
         
-        send_text_message(phone_number, msg)
+        # Send confirmation with buttons
+        send_booking_confirmation_buttons(phone_number, booking_details)
         
-        state['num_seats'] = num_seats
-        state['selected_seats'] = selected_seats
-        state['total_amount'] = float(total_amount)
-        update_conversation_state(phone_number, 'CONFIRM_BOOKING', state)
+        # Update state with booking details
+        new_state = state.copy()
+        new_state['service_class'] = class_type
+        new_state['trip_id'] = trip.id
+        new_state['num_seats'] = num_seats
+        new_state['selected_seats'] = [selected_seat]  # List format
+        new_state['total_amount'] = float(total_amount)
+        update_conversation_state(phone_number, 'CONFIRM_BOOKING', new_state)
         
-    except ValueError:
-        send_text_message(phone_number, "❌ Please enter a valid number (1-5).")
+        logger.info(f"✅ Booking ready for confirmation with button UI")
+        
+    except Route.DoesNotExist:
+        logger.error(f"Route not found: {state.get('route_id')}")
+        send_text_message(phone_number, "❌ Route not found. Please type 'menu' to start again.")
     except Exception as e:
-        logger.error(f"Error in seat selection: {str(e)}")
+        logger.error(f"Error in class selection: {str(e)}", exc_info=True)
+        send_text_message(phone_number, "An error occurred. Please type 'menu' to start again.")
 
 
 def handle_booking_confirmation(phone_number, customer, message, state):
@@ -428,7 +414,7 @@ def handle_booking_confirmation(phone_number, customer, message, state):
             conversation_state.pop(phone_number, None)
             
         except Exception as e:
-            logger.error(f"Error creating booking: {str(e)}")
+            logger.error(f"Error creating booking: {str(e)}", exc_info=True)
             send_text_message(phone_number, "❌ Sorry, booking failed. Please try again or contact support.")
     
     elif message.upper() in ['NO', 'N', 'CANCEL']:
@@ -508,9 +494,9 @@ def handle_help(phone_number):
     """Show help and contact information"""
     msg = """ℹ️ *Help & Support*
 
-📞 Call: +237 XXX XXX XXX
-📧 Email: support@busagency.com
-🕐 Office Hours: 8 AM - 6 PM
+📞 Call: +237 654 774 284
+📧 Email: vatican@busagency.com
+🕐 Office Hours: 5 AM - 10 PM
 
 For urgent assistance, please call us directly.
 
@@ -525,4 +511,4 @@ def update_conversation_state(phone_number, step, data):
         'step': step,
         **data
     }
-    logger.info(f"Updated state for {phone_number}: step={step}")
+    logger.info(f"✅ Updated state for {phone_number}: step={step}")
