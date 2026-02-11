@@ -3,11 +3,18 @@ from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from django.utils import timezone
+from django.views.decorators.csrf import csrf_exempt
+import json
 
 from .models import Payment
 from .serializers import PaymentSerializer, InitiatePaymentSerializer, VerifyPaymentSerializer
-from bookings.models import Booking, LoyaltyTransaction
-from .mobile_money import initiate_mtn_payment, initiate_orange_payment, verify_payment_status
+from bookings.models import Booking, LoyaltyTransaction, Seat
+from .flutterwave_integration import (
+    initiate_mobile_money_payment,
+    verify_payment_status,
+    mock_initiate_payment,
+    mock_verify_payment
+)
 
 
 class PaymentViewSet(viewsets.ModelViewSet):
@@ -17,7 +24,10 @@ class PaymentViewSet(viewsets.ModelViewSet):
     
     @action(detail=False, methods=['post'], permission_classes=[AllowAny])
     def initiate(self, request):
-        """Initiate mobile money payment"""
+        """
+        Initiate mobile money payment via Flutterwave
+        This triggers USSD push to user's phone
+        """
         serializer = InitiatePaymentSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         
@@ -28,38 +38,49 @@ class PaymentViewSet(viewsets.ModelViewSet):
         try:
             booking = Booking.objects.get(id=booking_id)
             
-            # Create payment record
-            payment = Payment.objects.create(
+            # Check if payment already exists
+            if hasattr(booking, 'payment') and booking.payment.status == 'SUCCESS':
+                return Response({
+                    'success': False,
+                    'error': 'This booking has already been paid for'
+                }, status=status.HTTP_400_BAD_REQUEST)
+            
+            # Create or update payment record
+            payment, created = Payment.objects.get_or_create(
                 booking=booking,
-                customer=booking.customer,
-                amount=booking.total_amount,
-                payment_method=payment_method,
-                phone_number=phone_number,
-                status='PENDING'
+                defaults={
+                    'customer': booking.customer,
+                    'amount': booking.total_amount,
+                    'payment_method': payment_method,
+                    'phone_number': phone_number,
+                    'status': 'PENDING'
+                }
             )
             
-            # Initiate payment with mobile money provider
-            if payment_method == 'MTN_MOMO':
-                result = initiate_mtn_payment(payment)
-            elif payment_method == 'ORANGE_MONEY':
-                result = initiate_orange_payment(payment)
+            if not created:
+                # Update existing payment
+                payment.payment_method = payment_method
+                payment.phone_number = phone_number
+                payment.status = 'PENDING'
+                payment.save()
+            
+            # Use mock for testing, real Flutterwave for production
+            USE_MOCK = getattr(settings, 'USE_MOCK_PAYMENT', False)
+            
+            if USE_MOCK:
+                result = mock_initiate_payment(payment)
             else:
-                return Response(
-                    {'error': 'Invalid payment method'},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
+                result = initiate_mobile_money_payment(payment)
             
             if result['success']:
-                payment.transaction_id = result.get('transaction_id', '')
-                payment.provider_reference = result.get('reference', '')
-                payment.save()
-                
                 return Response({
                     'success': True,
                     'message': 'Payment initiated successfully',
-                    'transaction_id': payment.transaction_id,
+                    'transaction_id': result['transaction_id'],
                     'payment_id': payment.id,
-                    'instructions': result.get('instructions', 'Please complete payment on your phone')
+                    'instructions': result.get('instructions', 'Please check your phone to complete payment'),
+                    'amount': str(payment.amount),
+                    'currency': 'XAF'
                 })
             else:
                 payment.status = 'FAILED'
@@ -77,64 +98,68 @@ class PaymentViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_404_NOT_FOUND
             )
         except Exception as e:
+            logger.error(f"Payment initiation error: {str(e)}", exc_info=True)
             return Response(
-                {'error': str(e)},
+                {'error': f'An error occurred: {str(e)}'},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
     
     @action(detail=False, methods=['post'], permission_classes=[AllowAny])
     def verify(self, request):
-        """Verify payment status"""
+        """Verify payment status with Flutterwave"""
         serializer = VerifyPaymentSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         
         transaction_id = serializer.validated_data['transaction_id']
         
         try:
-            payment = Payment.objects.get(transaction_id=transaction_id)
+            payment = Payment.objects.get(flutterwave_tx_ref=transaction_id)
             
-            # Verify with mobile money provider
-            result = verify_payment_status(payment)
+            # Use mock for testing
+            USE_MOCK = getattr(settings, 'USE_MOCK_PAYMENT', False)
+            
+            if USE_MOCK:
+                result = mock_verify_payment(payment)
+            else:
+                result = verify_payment_status(payment)
             
             if result['status'] == 'SUCCESS':
+                # Mark payment as successful
                 payment.status = 'SUCCESS'
                 payment.completed_at = timezone.now()
                 payment.save()
                 
-                # Update booking payment status
+                # Update booking
                 booking = payment.booking
                 booking.payment_status = 'COMPLETED'
-                booking.payment_reference = payment.transaction_id
+                booking.payment_reference = payment.flutterwave_tx_ref
                 booking.save()
                 
                 # Add loyalty points
-                LoyaltyTransaction.objects.create(
-                    customer=booking.customer,
-                    booking=booking,
-                    trip_count=booking.customer.total_trips + 1
-                )
-                
                 free_ticket_issued = booking.customer.add_loyalty_point(booking)
                 
-                # Generate and send ticket via WhatsApp
-                from whatsapp_integration.whatsapp_service import send_ticket_via_whatsapp
-                send_ticket_via_whatsapp(booking)
+                # Send ticket via WhatsApp
+                from whatsapp_integration.whatsapp_service import send_booking_confirmation
+                send_booking_confirmation(booking.customer.phone_number, booking)
                 
                 return Response({
                     'success': True,
                     'message': 'Payment verified successfully',
                     'booking_reference': booking.booking_reference,
-                    'free_ticket_issued': free_ticket_issued
+                    'free_ticket_issued': free_ticket_issued,
+                    'amount': str(result.get('amount', payment.amount)),
+                    'currency': result.get('currency', 'XAF')
                 })
             
             elif result['status'] == 'PENDING':
                 return Response({
                     'success': False,
                     'status': 'PENDING',
-                    'message': 'Payment is still pending. Please try again in a few moments.'
+                    'message': result.get('message', 'Payment is being processed. Please wait and try again.')
                 })
             
             else:
+                # Payment failed
                 payment.status = 'FAILED'
                 payment.failure_reason = result.get('message', 'Payment failed')
                 payment.save()
@@ -145,13 +170,12 @@ class PaymentViewSet(viewsets.ModelViewSet):
                 booking.save()
                 
                 # Release reserved seats
-                from bookings.models import Seat
                 for seat_num in booking.seat_numbers:
-                    seat = Seat.objects.get(
-                        trip=booking.trip,
-                        seat_number=seat_num
-                    )
-                    seat.release_seat()
+                    try:
+                        seat = Seat.objects.get(trip=booking.trip, seat_number=seat_num)
+                        seat.release_seat()
+                    except Seat.DoesNotExist:
+                        pass
                 
                 # Update trip available seats
                 booking.trip.available_seats += booking.number_of_seats
@@ -169,21 +193,36 @@ class PaymentViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_404_NOT_FOUND
             )
     
-    @action(detail=False, methods=['post'])
+    @action(detail=False, methods=['post'], permission_classes=[AllowAny])
+    @csrf_exempt
     def webhook(self, request):
-        """Handle payment webhook from mobile money provider"""
-        # This will be called by MTN/Orange to notify payment status
-        # Implementation depends on provider's webhook format
-        
-        transaction_id = request.data.get('transaction_id')
-        status_code = request.data.get('status')
-        
+        """
+        Handle payment webhook from Flutterwave
+        Called automatically when payment status changes
+        """
         try:
-            payment = Payment.objects.get(transaction_id=transaction_id)
+            # Verify webhook signature (recommended for production)
+            # secret_hash = request.headers.get('verif-hash')
+            # if secret_hash != settings.FLUTTERWAVE_SECRET_HASH:
+            #     return Response({'status': 'invalid'}, status=status.HTTP_401_UNAUTHORIZED)
             
-            if status_code in ['SUCCESS', 'SUCCESSFUL', 'COMPLETED']:
+            data = request.data
+            logger.info(f"Flutterwave webhook received: {data}")
+            
+            tx_ref = data.get('txRef') or data.get('tx_ref')
+            flw_status = data.get('status', '').lower()
+            
+            if not tx_ref:
+                return Response({'status': 'no_ref'}, status=status.HTTP_400_BAD_REQUEST)
+            
+            # Find payment
+            payment = Payment.objects.get(flutterwave_tx_ref=tx_ref)
+            
+            # Update payment status
+            if flw_status == 'successful':
                 payment.status = 'SUCCESS'
                 payment.completed_at = timezone.now()
+                payment.flutterwave_status = flw_status
                 payment.save()
                 
                 # Update booking
@@ -191,36 +230,50 @@ class PaymentViewSet(viewsets.ModelViewSet):
                 booking.payment_status = 'COMPLETED'
                 booking.save()
                 
-                # Send ticket
-                from whatsapp_integration.whatsapp_service import send_ticket_via_whatsapp
-                send_ticket_via_whatsapp(booking)
-            
-            elif status_code in ['FAILED', 'REJECTED']:
+                # Add loyalty points
+                booking.customer.add_loyalty_point(booking)
+                
+                # Send ticket via WhatsApp
+                from whatsapp_integration.whatsapp_service import send_booking_confirmation
+                send_booking_confirmation(booking.customer.phone_number, booking)
+                
+            elif flw_status == 'failed':
                 payment.status = 'FAILED'
-                payment.failure_reason = request.data.get('message', 'Payment failed')
+                payment.failure_reason = data.get('message', 'Payment failed')
+                payment.flutterwave_status = flw_status
                 payment.save()
+                
+                # Release seats
+                booking = payment.booking
+                for seat_num in booking.seat_numbers:
+                    try:
+                        seat = Seat.objects.get(trip=booking.trip, seat_number=seat_num)
+                        seat.release_seat()
+                    except:
+                        pass
             
             return Response({'status': 'received'}, status=status.HTTP_200_OK)
             
         except Payment.DoesNotExist:
-            return Response(
-                {'error': 'Payment not found'},
-                status=status.HTTP_404_NOT_FOUND
-            )
+            logger.error(f"Payment not found for webhook: {tx_ref}")
+            return Response({'error': 'Payment not found'}, status=status.HTTP_404_NOT_FOUND)
+        except Exception as e:
+            logger.error(f"Webhook processing error: {str(e)}", exc_info=True)
+            return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def payment_statistics(request):
-    """Get payment statistics"""
+    """Get payment statistics for admin dashboard"""
     from django.db.models import Sum, Count
-    from datetime import datetime, timedelta
+    from datetime import timedelta
     
-    # Date range
+    # Date range (last 30 days)
     end_date = timezone.now()
     start_date = end_date - timedelta(days=30)
     
-    # Total revenue (online only)
+    # Total revenue
     total_revenue = Payment.objects.filter(
         status='SUCCESS',
         completed_at__gte=start_date
@@ -235,20 +288,27 @@ def payment_statistics(request):
         total=Sum('amount')
     )
     
-    # Daily revenue
-    daily_revenue = Payment.objects.filter(
+    # Success rate
+    total_payments = Payment.objects.filter(initiated_at__gte=start_date).count()
+    successful_payments = Payment.objects.filter(
         status='SUCCESS',
-        completed_at__gte=start_date
-    ).extra(
-        select={'day': 'DATE(completed_at)'}
-    ).values('day').annotate(
-        total=Sum('amount'),
-        count=Count('id')
-    ).order_by('day')
+        initiated_at__gte=start_date
+    ).count()
+    
+    success_rate = (successful_payments / total_payments * 100) if total_payments > 0 else 0
     
     return Response({
-        'period': f'{start_date.date()} to {end_date.date()}',
+        'period': {
+            'start': start_date.date().isoformat(),
+            'end': end_date.date().isoformat()
+        },
         'total_revenue': float(total_revenue),
         'payment_methods': list(payment_methods),
-        'daily_revenue': list(daily_revenue)
+        'success_rate': round(success_rate, 2),
+        'total_transactions': total_payments,
+        'successful_transactions': successful_payments
     })
+
+
+import logging
+logger = logging.getLogger(__name__)
