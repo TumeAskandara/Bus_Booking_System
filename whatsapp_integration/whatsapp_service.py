@@ -2,6 +2,7 @@
 """
 WhatsApp Service using Meta Cloud API
 Supports interactive buttons, lists, and rich messages
+Includes payment method selection buttons
 """
 import requests
 from django.conf import settings
@@ -131,13 +132,10 @@ def send_welcome_menu(to_number):
 
 
 def send_route_menu(to_number):
-    """
-    Send available routes as an interactive list
-    Routes are displayed IMMEDIATELY without needing to click an intermediate button
-    """
+    """Send available routes as an interactive list"""
     from bookings.models import Route
     
-    routes = Route.objects.filter(is_active=True).order_by('origin', 'destination')[:10]  # Max 10 items in WhatsApp list
+    routes = Route.objects.filter(is_active=True).order_by('origin', 'destination')[:10]
     
     if not routes.exists():
         logger.warning("No active routes to display")
@@ -145,16 +143,13 @@ def send_route_menu(to_number):
     
     rows = []
     for route in routes:
-        # Create a clear title and description for each route
         title = f'{route.origin} → {route.destination}'
-        
-        # Show price range in description
         description = f"From {route.economy_price:,.0f} XAF | {route.distance_km}km"
         
         rows.append({
             'id': f'route_{route.id}',
-            'title': title[:24],  # WhatsApp limit: 24 chars for title
-            'description': description[:72]  # WhatsApp limit: 72 chars for description
+            'title': title[:24],  # WhatsApp limit: 24 chars
+            'description': description[:72]  # WhatsApp limit: 72 chars
         })
     
     interactive = {
@@ -238,7 +233,7 @@ def send_date_time_selection_buttons(to_number, route):
 
 
 def send_service_class_buttons(to_number, route):
-    """Send service class selection with reply buttons - DIRECTLY BOOKS 1 SEAT"""
+    """Send service class selection with reply buttons"""
     interactive = {
         'type': 'button',
         'body': {
@@ -326,9 +321,55 @@ Please confirm your booking:"""
     return send_whatsapp_message(to_number, 'interactive', interactive=interactive)
 
 
+def send_payment_method_buttons(to_number, booking):
+    """Send payment method selection with MTN and Orange buttons"""
+    seats_str = ', '.join(map(str, booking.seat_numbers))
+    
+    interactive = {
+        'type': 'button',
+        'body': {
+            'text': f"""✅ *BOOKING CREATED!*
+
+🎫 Reference: {booking.booking_reference}
+🗺️ Route: {booking.trip.route.origin} → {booking.trip.route.destination}
+📅 Date: {booking.trip.departure_date.strftime('%b %d, %Y')}
+💺 Seat: {seats_str}
+💰 Total: {booking.total_amount:,.0f} XAF
+
+━━━━━━━━━━━━━━━━━━━━━
+
+💳 *SELECT PAYMENT METHOD*
+
+Choose how you want to pay:"""
+        },
+        'action': {
+            'buttons': [
+                {
+                    'type': 'reply',
+                    'reply': {
+                        'id': 'pay_mtn',
+                        'title': '📱 MTN MoMo'
+                    }
+                },
+                {
+                    'type': 'reply',
+                    'reply': {
+                        'id': 'pay_orange',
+                        'title': '🍊 Orange Money'
+                    }
+                }
+            ]
+        },
+        'footer': {
+            'text': 'Payment required to confirm'
+        }
+    }
+    
+    return send_whatsapp_message(to_number, 'interactive', interactive=interactive)
+
+
 def send_booking_confirmation(to_number, booking):
-    """Send booking confirmation with all details"""
-    # Format seat numbers nicely
+    """Send booking confirmation with all details (legacy/fallback)"""
     seats_str = ', '.join(map(str, booking.seat_numbers))
     
     text = f"""
@@ -358,9 +399,9 @@ def send_booking_confirmation(to_number, booking):
 ⚠️ *Important*
 ━━━━━━━━━━━━━━━━━━━━━
 
-- Arrive *30 minutes* before departure
-- Bring a valid ID card
-- Show this message at check-in
+• Arrive *30 minutes* before departure
+• Bring a valid ID card
+• Show this message at check-in
 
 💳 *Payment*
 Please pay via MTN or Orange Mobile Money
@@ -398,8 +439,8 @@ Your package is ready for collection!
 🏢 Office Hours: 8:00 AM - 6:00 PM
 
 ⚠️ Requirements:
-- Valid ID card
-- This tracking number
+• Valid ID card
+• This tracking number
 
 ━━━━━━━━━━━━━━━━━━━━━
 

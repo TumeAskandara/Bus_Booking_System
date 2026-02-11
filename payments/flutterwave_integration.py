@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """
 Flutterwave Payment Integration
-Supports: MTN Mobile Money, Orange Money, Card Payments
+Supports: MTN Mobile Money, Orange Money with USSD Push
 Documentation: https://developer.flutterwave.com/docs
 """
-from rave_python import Rave, RaveExceptions, Misc
+from rave_python import Rave, RaveExceptions  # Misc removed - not needed
 from django.conf import settings
 import uuid
 import logging
@@ -17,7 +17,7 @@ def get_rave_client():
     return Rave(
         settings.FLUTTERWAVE_PUBLIC_KEY,
         settings.FLUTTERWAVE_SECRET_KEY,
-        usingEnv=False  # Set to True for production
+        usingEnv=False  
     )
 
 
@@ -114,12 +114,6 @@ def initiate_mobile_money_payment(payment):
             'success': False,
             'error': 'Incomplete payment details. Please check phone number and try again.'
         }
-    except RaveExceptions.InitiateChargeError as e:
-        logger.error(f"Charge initiation error: {str(e)}")
-        return {
-            'success': False,
-            'error': 'Failed to initiate payment. Please try again.'
-        }
     except Exception as e:
         logger.error(f"Flutterwave payment error: {str(e)}", exc_info=True)
         return {
@@ -130,50 +124,51 @@ def initiate_mobile_money_payment(payment):
 
 def verify_payment_status(payment):
     """
-    Verify payment status with Flutterwave
-    
+    Verify payment status with Flutterwave.
+    Uses rave.MobileMoney.verify() — no Misc class needed.
+
     Args:
         payment: Payment object
-    
+
     Returns:
         dict: Status result
     """
     try:
         rave = get_rave_client()
-        
+
         tx_ref = payment.flutterwave_tx_ref or payment.transaction_id
-        
+
         if not tx_ref:
             return {
                 'status': 'ERROR',
                 'message': 'No transaction reference found'
             }
-        
+
         logger.info(f"Verifying payment: {tx_ref}")
-        
-        # Verify transaction
-        response = rave.Transaction.verify(tx_ref)
-        
+
+        # Verify using MobileMoney — works for both MTN and Orange
+        response = rave.MobileMoney.verify(tx_ref)
+
         logger.info(f"Verification response: {response}")
-        
+
         if response.get("error"):
             return {
                 'status': 'ERROR',
                 'message': response.get("error", "Verification failed")
             }
-        
-        # Get transaction data
-        data = response.get("data", {})
-        status = data.get("status", "").lower()
-        charged_amount = float(data.get("charged_amount", 0))
+
+        # rave_python wraps the result in "transactionComplete"
+        data = response.get("transactionComplete", response)
+        status = str(data.get("status", "")).lower()
+        charged_amount = float(data.get("amount", 0))
         currency = data.get("currency", "")
-        
-        # Update Flutterwave transaction ID
-        if not payment.flutterwave_transaction_id and data.get("flwRef"):
-            payment.flutterwave_transaction_id = data.get("flwRef")
+
+        # Update Flutterwave transaction ID if missing
+        flw_ref = data.get("flwRef") or data.get("txRef")
+        if not payment.flutterwave_transaction_id and flw_ref:
+            payment.flutterwave_transaction_id = flw_ref
             payment.save()
-        
-        # Check if payment is successful
+
         if status == "successful" and currency == "XAF" and charged_amount >= float(payment.amount):
             return {
                 'status': 'SUCCESS',
@@ -196,7 +191,13 @@ def verify_payment_status(payment):
                 'status': 'UNKNOWN',
                 'message': f'Unknown payment status: {status}'
             }
-            
+
+    except RaveExceptions.TransactionVerificationError as e:
+        logger.error(f"Transaction verification error: {e.err}", exc_info=True)
+        return {
+            'status': 'ERROR',
+            'message': f'Verification error: {e.err}'
+        }
     except Exception as e:
         logger.error(f"Payment verification error: {str(e)}", exc_info=True)
         return {
@@ -208,50 +209,40 @@ def verify_payment_status(payment):
 def format_cameroon_phone(phone):
     """
     Format phone number for Cameroon
-    Input: 237670123456, +237670123456, 670123456, 6701234 56
+    Input: 237670123456, +237670123456, 670123456, 670 123 456
     Output: 237670123456
     """
-    # Remove all non-numeric characters
     phone = ''.join(filter(str.isdigit, phone))
-    
-    # Remove leading zeros
     phone = phone.lstrip('0')
-    
-    # Add country code if missing
     if not phone.startswith('237'):
         phone = '237' + phone
-    
     return phone
 
 
 def get_network_from_phone(phone):
     """
     Determine mobile network from phone number
-    
+
     Cameroon Mobile Prefixes:
-    - MTN: 650, 651, 652, 653, 654, 670, 671, 672, 673, 674, 675, 676, 677, 678, 679, 680, 681, 682, 683
-    - Orange: 655, 656, 657, 658, 659, 690, 691, 692, 693, 694, 695, 696, 697, 698, 699
+    - MTN: 650-654, 670-683
+    - Orange: 655-659, 690-699
     """
-    # Extract prefix (first 3 digits after country code)
     if phone.startswith('237') and len(phone) >= 6:
         prefix = phone[3:6]
     else:
         prefix = phone[:3]
-    
-    # MTN prefixes
-    mtn_prefixes = ['650', '651', '652', '653', '654', '670', '671', '672', '673', '674', 
+
+    mtn_prefixes = ['650', '651', '652', '653', '654', '670', '671', '672', '673', '674',
                     '675', '676', '677', '678', '679', '680', '681', '682', '683']
-    
-    # Orange prefixes
-    orange_prefixes = ['655', '656', '657', '658', '659', '690', '691', '692', '693', 
+
+    orange_prefixes = ['655', '656', '657', '658', '659', '690', '691', '692', '693',
                        '694', '695', '696', '697', '698', '699']
-    
+
     if prefix in mtn_prefixes:
         return 'MTN'
     elif prefix in orange_prefixes:
         return 'Orange'
     else:
-        # Default to MTN if unknown
         logger.warning(f"Unknown prefix {prefix}, defaulting to MTN")
         return 'MTN'
 
@@ -259,32 +250,36 @@ def get_network_from_phone(phone):
 def get_transaction_fee(amount):
     """
     Calculate Flutterwave transaction fee
-    Fee: 1.4% + processing fee
+    Fee: 1.4% + 100 XAF processing fee
     """
-    percentage_fee = amount * 0.014  # 1.4%
-    processing_fee = 100  # 100 XAF processing fee (example)
-    total_fee = percentage_fee + processing_fee
-    return round(total_fee, 2)
+    percentage_fee = amount * 0.014
+    processing_fee = 100
+    return round(percentage_fee + processing_fee, 2)
 
 
 # Testing/Mock functions
 def mock_initiate_payment(payment):
     """Mock payment for testing without actual API calls"""
     tx_ref = f"MOCK-{uuid.uuid4().hex[:12].upper()}"
-    
+
     payment.flutterwave_tx_ref = tx_ref
+    payment.transaction_id = tx_ref
     payment.save()
-    
+
+    logger.info(f"🧪 MOCK payment initiated: {tx_ref}")
+
     return {
         'success': True,
         'transaction_id': tx_ref,
         'flw_ref': f'FLW-MOCK-{uuid.uuid4().hex[:8]}',
-        'instructions': '🧪 MOCK: Payment will auto-complete in 5 seconds'
+        'instructions': '🧪 MOCK: Payment will auto-complete in 10 seconds for testing'
     }
 
 
 def mock_verify_payment(payment):
     """Mock payment verification for testing"""
+    logger.info(f"🧪 MOCK payment verification: {payment.flutterwave_tx_ref}")
+
     return {
         'status': 'SUCCESS',
         'message': 'Mock payment successful',

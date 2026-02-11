@@ -140,3 +140,26 @@ ORANGE_API_URL = config('ORANGE_API_URL', default='https://api.orange.com/oauth/
 ORANGE_CLIENT_ID = config('ORANGE_CLIENT_ID', default='')
 ORANGE_CLIENT_SECRET = config('ORANGE_CLIENT_SECRET', default='')
 ORANGE_MERCHANT_CODE = config('ORANGE_MERCHANT_CODE', default='')
+
+# Add these to your bus_booking/settings.py file (at the end)
+
+# ======================
+# FLUTTERWAVE SETTINGS
+# ======================
+
+from decouple import config
+
+# Flutterwave API Keys (from your sandbox account)
+FLUTTERWAVE_PUBLIC_KEY = config('FLUTTERWAVE_PUBLIC_KEY', default='36c261f-a9a2-4887-a6ae-175990a90534')
+FLUTTERWAVE_SECRET_KEY = config('FLUTTERWAVE_SECRET_KEY', default='B8seDYO445owiPuuvqPGvMsG0C8RQnBo')
+FLUTTERWAVE_ENCRYPTION_KEY = config('FLUTTERWAVE_ENCRYPTION_KEY', default='s0gQlDVvoi4J+cLnAbulnBfLVSyqRPPn89iUB/9bTcs=')
+
+# Webhook secret hash (for verifying webhook requests)
+FLUTTERWAVE_SECRET_HASH = config('FLUTTERWAVE_SECRET_HASH', default='your-webhook-secret')
+
+# Frontend/API URLs (for payment redirects)
+FRONTEND_URL = config('FRONTEND_URL', default='http://localhost:3000')
+API_URL = config('API_URL', default='http://127.0.0.1:8000')
+
+# Use mock payment for testing (set to False in production)
+USE_MOCK_PAYMENT = config('USE_MOCK_PAYMENT', default=True, cast=bool)

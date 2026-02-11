@@ -2,7 +2,7 @@
 """
 WhatsApp Conversation Handler for Meta Cloud API
 Handles all incoming messages including interactive button/list responses
-NO SEAT SELECTION - Auto-assigns 1 seat per booking
+Includes Flutterwave payment integration with MTN/Orange buttons
 """
 from bookings.models import Customer, Route, Trip, Booking, Parcel, Seat
 from .whatsapp_service import (
@@ -13,6 +13,7 @@ from .whatsapp_service import (
     send_text_message,
     send_booking_confirmation,
     send_booking_confirmation_buttons,
+    send_payment_method_buttons,
 )
 from django.utils import timezone
 from datetime import datetime, timedelta
@@ -66,7 +67,7 @@ def handle_incoming_message(webhook_data):
             print(f"Text: {message_body}")
             
         elif message_type == 'interactive':
-            # This is the KEY fix - properly extract interactive responses
+            # Extract interactive responses (buttons/lists)
             interactive = message.get('interactive', {})
             interactive_type = interactive.get('type')
             
@@ -176,9 +177,15 @@ def handle_incoming_message(webhook_data):
             handle_booking_confirmation(from_number, customer, 'NO', state)
             return True
         
-        # 7. State-based handlers (context-dependent)
+        # 7. Payment method selection (from buttons - format: pay_mtn or pay_orange)
+        if message_body.startswith('pay_'):
+            logger.info(f"User selected payment method: {message_body}")
+            handle_payment_button(from_number, customer, message_body, state)
+            return True
+        
+        # 8. State-based handlers (context-dependent)
         if current_step == 'CONFIRM_BOOKING':
-            # Legacy text confirmation (keep for backwards compatibility)
+            # Legacy text confirmation (fallback)
             if message_body.upper() in ['YES', 'Y', 'NO', 'N', 'CONFIRM', 'CANCEL']:
                 logger.info("Handling booking confirmation (text fallback)")
                 handle_booking_confirmation(from_number, customer, message_body, state)
@@ -189,7 +196,7 @@ def handle_incoming_message(webhook_data):
             handle_parcel_tracking(from_number, customer, message_body)
             return True
         
-        # 8. Fallback - unrecognized input
+        # 9. Fallback - unrecognized input
         logger.warning(f"Unhandled message: step={current_step}, message={message_body}")
         send_text_message(from_number, "Sorry, I didn't understand that. Type 'menu' to see options.")
         return True
@@ -215,7 +222,20 @@ def handle_start(phone_number, customer):
 
 def handle_book_ticket(phone_number, customer):
     """Start ticket booking flow - show routes"""
-    logger.info(f"Sending route menu to {phone_number}")
+    from bookings.models import Route
+    
+    logger.info(f"Checking available routes for {phone_number}")
+    
+    # Check if there are any active routes
+    routes = Route.objects.filter(is_active=True)
+    
+    if not routes.exists():
+        logger.warning("No active routes available!")
+        send_text_message(phone_number, "❌ Sorry, no routes are currently available. Please try again later or contact support.")
+        handle_start(phone_number, customer)
+        return
+    
+    logger.info(f"Sending {routes.count()} routes to {phone_number}")
     result = send_route_menu(phone_number)
     logger.info(f"Route menu send result: {result}")
     update_conversation_state(phone_number, 'SELECT_ROUTE', {})
@@ -231,7 +251,7 @@ def handle_route_selection(phone_number, customer, route_id_str, state):
         route = Route.objects.get(id=route_id)
         logger.info(f"Found route: {route.origin} to {route.destination}")
         
-        # Send date+time selection buttons immediately
+        # Send date+time selection buttons
         send_date_time_selection_buttons(phone_number, route)
         
         # Update state with route_id
@@ -285,17 +305,17 @@ def handle_datetime_selection(phone_number, customer, datetime_str, state):
 def handle_class_selection_and_book(phone_number, customer, class_str, state):
     """
     Handle service class selection and PREPARE BOOKING with 1 seat
-    Shows confirmation buttons instead of text YES/NO
+    Shows confirmation buttons
     """
     try:
-        # Extract class and route ID (format: economy_1, regular_2, vip_3)
+        # Extract class (format: economy_1, regular_2, vip_3)
         parts = class_str.split('_')
         class_type = parts[0].upper()
         
         logger.info(f"Class selected: {class_type}")
         logger.info(f"Current state: {state}")
         
-        # Verify we have required state
+        # Verify required state
         if 'route_id' not in state or 'travel_date' not in state or 'departure_time' not in state:
             logger.error("Missing required state data")
             send_text_message(phone_number, "❌ Session expired. Please type 'menu' to start again.")
@@ -338,7 +358,7 @@ def handle_class_selection_and_book(phone_number, customer, class_str, state):
         
         logger.info(f"Auto-assigned seat: {selected_seat}, Total: {total_amount}")
         
-        # Prepare booking details for confirmation
+        # Prepare booking details
         booking_details = {
             'route_name': f"{route.origin} → {route.destination}",
             'travel_date': travel_date.strftime('%B %d, %Y'),
@@ -351,16 +371,16 @@ def handle_class_selection_and_book(phone_number, customer, class_str, state):
         # Send confirmation with buttons
         send_booking_confirmation_buttons(phone_number, booking_details)
         
-        # Update state with booking details
+        # Update state
         new_state = state.copy()
         new_state['service_class'] = class_type
         new_state['trip_id'] = trip.id
         new_state['num_seats'] = num_seats
-        new_state['selected_seats'] = [selected_seat]  # List format
+        new_state['selected_seats'] = [selected_seat]
         new_state['total_amount'] = float(total_amount)
         update_conversation_state(phone_number, 'CONFIRM_BOOKING', new_state)
         
-        logger.info(f"✅ Booking ready for confirmation with button UI")
+        logger.info(f"✅ Booking ready for confirmation")
         
     except Route.DoesNotExist:
         logger.error(f"Route not found: {state.get('route_id')}")
@@ -370,65 +390,8 @@ def handle_class_selection_and_book(phone_number, customer, class_str, state):
         send_text_message(phone_number, "An error occurred. Please type 'menu' to start again.")
 
 
-# def handle_booking_confirmation(phone_number, customer, message, state):
-#     """Handle booking confirmation (YES/NO)"""
-#     if message.upper() in ['YES', 'Y', 'CONFIRM']:
-#         try:
-#             trip = Trip.objects.get(id=state['trip_id'])
-            
-#             # Create booking
-#             booking = Booking.objects.create(
-#                 customer=customer,
-#                 trip=trip,
-#                 passenger_name=customer.full_name,
-#                 passenger_phone=phone_number,
-#                 passenger_id_number='',
-#                 seat_numbers=state['selected_seats'],
-#                 service_class=state['service_class'],
-#                 number_of_seats=state['num_seats'],
-#                 total_amount=state['total_amount'],
-#                 payment_method='MTN_MOMO',
-#                 payment_status='PENDING',
-#                 booking_channel='WHATSAPP'
-#             )
-            
-#             logger.info(f"Booking created: {booking.booking_reference}")
-            
-#             # Reserve seats
-#             for seat_num in state['selected_seats']:
-#                 seat, created = Seat.objects.get_or_create(
-#                     trip=trip,
-#                     seat_number=seat_num,
-#                     defaults={'status': 'AVAILABLE'}
-#                 )
-#                 seat.reserve_seat(booking, state['service_class'])
-            
-#             # Update available seats
-#             trip.available_seats -= state['num_seats']
-#             trip.save()
-            
-#             # Send confirmation
-#             send_booking_confirmation(phone_number, booking)
-            
-#             # Reset state
-#             conversation_state.pop(phone_number, None)
-            
-#         except Exception as e:
-#             logger.error(f"Error creating booking: {str(e)}", exc_info=True)
-#             send_text_message(phone_number, "❌ Sorry, booking failed. Please try again or contact support.")
-    
-#     elif message.upper() in ['NO', 'N', 'CANCEL']:
-#         send_text_message(phone_number, "Booking cancelled. Type 'menu' to start again.")
-#         conversation_state.pop(phone_number, None)
-    
-#     else:
-#         send_text_message(phone_number, "Please reply *YES* to confirm or *NO* to cancel.")
-
-
-# Add these functions to your whatsapp_integration/conversation_handler.py
-
 def handle_booking_confirmation(phone_number, customer, message, state):
-    """Handle booking confirmation and initiate payment"""
+    """Handle booking confirmation and show payment buttons"""
     if message.upper() in ['YES', 'Y', 'CONFIRM']:
         try:
             trip = Trip.objects.get(id=state['trip_id'])
@@ -444,15 +407,14 @@ def handle_booking_confirmation(phone_number, customer, message, state):
                 service_class=state['service_class'],
                 number_of_seats=state['num_seats'],
                 total_amount=state['total_amount'],
-                payment_method='MTN_MOMO',  # Default, will be set during payment
+                payment_method='PENDING',
                 payment_status='PENDING',
                 booking_channel='WHATSAPP'
             )
             
-            logger.info(f"Booking created: {booking.booking_reference}")
+            logger.info(f"✅ Booking created: {booking.booking_reference}")
             
             # Reserve seats
-            from bookings.models import Seat
             for seat_num in state['selected_seats']:
                 seat, created = Seat.objects.get_or_create(
                     trip=trip,
@@ -465,15 +427,15 @@ def handle_booking_confirmation(phone_number, customer, message, state):
             trip.available_seats -= state['num_seats']
             trip.save()
             
-            # Send booking confirmation with payment options
-            send_payment_options(phone_number, booking)
+            # Send payment method buttons (MTN/Orange)
+            send_payment_method_buttons(phone_number, booking)
             
-            # Update state to wait for payment method selection
-            state['booking_id'] = booking.id
-            update_conversation_state(phone_number, 'SELECT_PAYMENT_METHOD', state)
+            # Update state for payment
+            new_state = {'booking_id': booking.id}
+            update_conversation_state(phone_number, 'SELECT_PAYMENT_METHOD', new_state)
             
         except Exception as e:
-            logger.error(f"Error creating booking: {str(e)}")
+            logger.error(f"Error creating booking: {str(e)}", exc_info=True)
             send_text_message(phone_number, "❌ Sorry, booking failed. Please try again or contact support.")
     
     elif message.upper() in ['NO', 'N', 'CANCEL']:
@@ -481,81 +443,79 @@ def handle_booking_confirmation(phone_number, customer, message, state):
         conversation_state.pop(phone_number, None)
     
     else:
-        send_text_message(phone_number, "Please reply *YES* to confirm or *NO* to cancel.")
+        send_text_message(phone_number, "Please click CONFIRM or CANCEL button.")
 
 
-def send_payment_options(phone_number, booking):
-    """Send payment method selection after booking is created"""
-    msg = f"""✅ *BOOKING CREATED!*
-
-Reference: {booking.booking_reference}
-Route: {booking.trip.route.origin} → {booking.trip.route.destination}
-Date: {booking.trip.departure_date}
-Seats: {', '.join(map(str, booking.seat_numbers))}
-Total: {booking.total_amount:,.0f} XAF
-
-━━━━━━━━━━━━━━━━━━━━━
-
-💳 *PAYMENT OPTIONS*
-
-Reply with:
-1️⃣ MTN Mobile Money
-2️⃣ Orange Money
-
-_Payment is required to confirm your booking_"""
-    
-    send_text_message(phone_number, msg)
-
-
-def handle_payment_method_selection(phone_number, customer, message, state):
-    """Handle payment method selection and initiate payment"""
-    payment_methods = {
-        '1': 'MTN_MOMO',
-        '2': 'ORANGE_MONEY',
-        'mtn': 'MTN_MOMO',
-        'orange': 'ORANGE_MONEY'
-    }
-    
-    payment_method = payment_methods.get(message.lower())
-    
-    if payment_method:
-        try:
-            from payments.models import Payment
-            from payments.flutterwave_integration import initiate_mobile_money_payment, mock_initiate_payment
-            from django.conf import settings
-            
-            booking = Booking.objects.get(id=state['booking_id'])
-            
-            # Create payment record
-            payment, created = Payment.objects.get_or_create(
-                booking=booking,
-                defaults={
-                    'customer': customer,
-                    'amount': booking.total_amount,
-                    'payment_method': payment_method,
-                    'phone_number': phone_number,
-                    'status': 'PENDING'
-                }
-            )
-            
-            if not created:
-                payment.payment_method = payment_method
-                payment.phone_number = phone_number
-                payment.status = 'PENDING'
-                payment.save()
-            
-            # Initiate payment
-            send_text_message(phone_number, "⏳ Initiating payment... Please wait.")
-            
-            USE_MOCK = getattr(settings, 'USE_MOCK_PAYMENT', False)
-            
-            if USE_MOCK:
-                result = mock_initiate_payment(payment)
-            else:
-                result = initiate_mobile_money_payment(payment)
-            
-            if result['success']:
-                msg = f"""💰 *PAYMENT INITIATED*
+def handle_payment_button(phone_number, customer, button_id, state):
+    """Handle payment method button clicks and initiate Flutterwave payment"""
+    try:
+        # Map button IDs to payment methods
+        payment_methods = {
+            'pay_mtn': 'MTN_MOMO',
+            'pay_orange': 'ORANGE_MONEY'
+        }
+        
+        payment_method = payment_methods.get(button_id)
+        
+        if not payment_method:
+            logger.error(f"Invalid payment button: {button_id}")
+            return
+        
+        logger.info(f"💳 Payment method selected: {payment_method}")
+        
+        # Get booking from state
+        booking_id = state.get('booking_id')
+        
+        if not booking_id:
+            logger.error("No booking_id in state!")
+            send_text_message(phone_number, "❌ Session expired. Please type 'menu' to start again.")
+            return
+        
+        from payments.models import Payment
+        from payments.flutterwave_integration import initiate_mobile_money_payment, mock_initiate_payment
+        from django.conf import settings
+        
+        booking = Booking.objects.get(id=booking_id)
+        
+        # Create payment record
+        payment, created = Payment.objects.get_or_create(
+            booking=booking,
+            defaults={
+                'customer': customer,
+                'amount': booking.total_amount,
+                'payment_method': payment_method,
+                'phone_number': phone_number,
+                'status': 'PENDING'
+            }
+        )
+        
+        if not created:
+            # Update existing payment
+            payment.payment_method = payment_method
+            payment.phone_number = phone_number
+            payment.status = 'PENDING'
+            payment.save()
+        
+        logger.info(f"Payment record created/updated: {payment.id}")
+        
+        # Send initiating message
+        send_text_message(phone_number, "⏳ Initiating payment... Please wait.")
+        
+        # Initiate payment (mock or real Flutterwave)
+        USE_MOCK = getattr(settings, 'USE_MOCK_PAYMENT', False)
+        
+        logger.info(f"USE_MOCK_PAYMENT: {USE_MOCK}")
+        
+        if USE_MOCK:
+            result = mock_initiate_payment(payment)
+        else:
+            result = initiate_mobile_money_payment(payment)
+        
+        logger.info(f"Payment initiation result: {result}")
+        
+        if result['success']:
+            # Payment initiated successfully
+            msg = f"""💰 *PAYMENT INITIATED*
 
 Transaction ID: {result['transaction_id']}
 
@@ -564,46 +524,85 @@ Transaction ID: {result['transaction_id']}
 ⏱️ You have 5 minutes to complete payment.
 
 After payment, it will be verified automatically."""
+            
+            send_text_message(phone_number, msg)
+            
+            # Clear conversation state
+            conversation_state.pop(phone_number, None)
+            
+            # Auto-verify for MOCK testing (simulates payment completion)
+            if USE_MOCK:
+                import threading
+                import time
                 
-                send_text_message(phone_number, msg)
-                
-                # Reset conversation
-                conversation_state.pop(phone_number, None)
-                
-                # Auto-verify after 10 seconds (for testing)
-                if USE_MOCK:
-                    import threading
-                    import time
-                    def auto_verify():
-                        time.sleep(10)
-                        from payments.views import verify_and_notify
-                        verify_and_notify(payment)
-                    threading.Thread(target=auto_verify).start()
-                
-            else:
-                msg = f"""❌ *PAYMENT FAILED*
+                def auto_verify():
+                    time.sleep(10)  # Wait 10 seconds
+                    try:
+                        from payments.flutterwave_integration import verify_payment_status
+                        
+                        verify_result = verify_payment_status(payment)
+                        
+                        if verify_result['status'] == 'SUCCESS':
+                            # Mark payment as successful
+                            payment.status = 'SUCCESS'
+                            payment.completed_at = timezone.now()
+                            payment.save()
+                            
+                            # Update booking
+                            booking.payment_status = 'COMPLETED'
+                            booking.payment_reference = payment.flutterwave_tx_ref or payment.transaction_id
+                            booking.save()
+                            
+                            # Add loyalty points
+                            booking.customer.add_loyalty_point(booking)
+                            
+                            # Send success message
+                            success_msg = f"""🎉 *PAYMENT SUCCESSFUL!*
 
-{result.get('error', 'Unable to initiate payment')}
+Your booking is now confirmed!
 
-Please try again or contact support."""
-                
-                send_text_message(phone_number, msg)
-                
-                # Return to payment options
-                send_payment_options(phone_number, booking)
-                
-        except Exception as e:
-            logger.error(f"Payment initiation error: {str(e)}")
-            send_text_message(phone_number, "❌ Payment error. Please try again or contact support.")
-    
-    else:
-        send_text_message(phone_number, "Please reply with *1* for MTN or *2* for Orange.")
+━━━━━━━━━━━━━━━━━━━━━
 
+🎫 Reference: {booking.booking_reference}
+💰 Amount: {payment.amount:,.0f} XAF
+💺 Seat: {', '.join(map(str, booking.seat_numbers))}
 
-# Add to the message routing in handle_incoming_message():
-# elif current_step == 'SELECT_PAYMENT_METHOD':
-#     logger.info("Handling payment method selection")
-#     handle_payment_method_selection(phone_number, customer, message_body, state)
+━━━━━━━━━━━━━━━━━━━━━
+
+Safe travels! 🚌
+
+_Type 'menu' for main menu_"""
+                            
+                            send_text_message(phone_number, success_msg)
+                    except Exception as e:
+                        logger.error(f"Auto-verify error: {str(e)}", exc_info=True)
+                
+                # Start verification thread
+                threading.Thread(target=auto_verify).start()
+        else:
+            # Payment initiation failed
+            error_msg = result.get('error', 'Unable to initiate payment')
+            
+            msg = f"""❌ *PAYMENT FAILED*
+
+{error_msg}
+
+Please try again or contact support.
+
+_Type 'menu' to restart_"""
+            
+            send_text_message(phone_number, msg)
+            
+            # Show payment buttons again
+            send_payment_method_buttons(phone_number, booking)
+            
+    except Booking.DoesNotExist:
+        logger.error(f"Booking not found: {booking_id}")
+        send_text_message(phone_number, "❌ Booking not found. Please type 'menu' to start again.")
+    except Exception as e:
+        logger.error(f"Payment button error: {str(e)}", exc_info=True)
+        send_text_message(phone_number, "❌ Payment error. Please contact support.")
+
 
 def handle_parcel_tracking(phone_number, customer, tracking_number):
     """Handle parcel tracking lookup"""
@@ -647,7 +646,7 @@ def handle_view_bookings(phone_number, customer):
     
     send_text_message(phone_number, msg.strip())
     
-    # Return to main menu after brief delay
+    # Return to main menu
     import time
     time.sleep(1)
     handle_start(phone_number, customer)
